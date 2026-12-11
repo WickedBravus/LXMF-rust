@@ -102,11 +102,10 @@ fn state_store_legacy_migration_and_culling() {
 
 #[test]
 fn state_store_bidirectional_python_lxmf_132_interop() {
-    let python = if PathBuf::from("/tmp/work-162/venv/bin/python").is_file() {
-        "/tmp/work-162/venv/bin/python".to_string()
-    } else {
-        "python3".to_string()
-    };
+    let python = std::env::var("LXMF_PYTHON")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "python3".to_string());
 
     let probe = Command::new(&python)
         .args([
@@ -412,4 +411,184 @@ fn wire_msgpack_depth_guard_blocks_deep_nesting_without_stack_overflow() {
     let mut shallow = vec![0x91u8; 10];
     shallow.push(0xc0);
     assert!(LXMRouter::wire_msgpack_within_depth(&shallow, 64));
+}
+
+
+#[test]
+fn corrupt_state_db_is_quarantined_and_recreated_cleanly() {
+    let dir = unique_temp_dir("corrupt_state");
+    let db_path = dir.join(lxmf_rust::state_store::DB_FILE);
+    fs::write(&db_path, b"this is not a valid sqlite database header!!").unwrap();
+    fs::write(dir.join("state.db-wal"), b"corrupt wal").unwrap();
+
+    let store = StateStore::open(db_path.clone()).expect("corrupt state.db should quarantine and reopen cleanly");
+    assert!(store.mark_locally_delivered(&[0x42u8; 32], 1700000100.0));
+    assert_eq!(store.load_delivered_transient_ids().len(), 1);
+    store.close_clean();
+
+    let quarantined: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name.contains(".unreadable-"))
+        .collect();
+    assert!(
+        quarantined.iter().any(|n| n.starts_with("state.db.unreadable-")),
+        "expected quarantined state.db backup, found: {quarantined:?}"
+    );
+    // Ensure the corrupt WAL bytes did not survive at state.db-wal (either quarantined or cleaned)
+    let wal_path = dir.join("state.db-wal");
+    if wal_path.exists() {
+        assert_ne!(fs::read(&wal_path).unwrap(), b"corrupt wal", "stale corrupt WAL must not remain");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn future_user_version_state_db_is_refused_without_quarantine() {
+    let dir = unique_temp_dir("future_ver");
+    let db_path = dir.join(lxmf_rust::state_store::DB_FILE);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+    }
+
+    let err = StateStore::open(db_path.clone()).err().expect("future user_version must be refused");
+    assert!(err.contains("user_version 99"), "unexpected error: {err}");
+    assert!(db_path.exists(), "future DB must NOT be quarantined or deleted");
+
+    let quarantined_count = fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name.contains(".unreadable-"))
+        .count();
+    assert_eq!(quarantined_count, 0, "future DB must never be moved aside");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn corrupt_peers_db_is_quarantined_and_recreated_cleanly() {
+    let dir = unique_temp_dir("corrupt_peers");
+    let db_path = dir.join(lxmf_rust::peer_store::DB_FILE);
+    fs::write(&db_path, b"not a sqlite file at all").unwrap();
+
+    let mut store = PeerStore::open(db_path.clone()).expect("corrupt peers.db should quarantine and reopen");
+    let peer_hash = [0xAAu8; 16];
+    store
+        .save_peer_snapshot(&peer_hash, b"peer-rec", 1700000200.0, &[vec![1u8; 32]], &[])
+        .unwrap();
+    assert_eq!(store.load_all().len(), 1);
+    store.close_clean();
+
+    let has_backup = fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .any(|n| n.starts_with("peers.db.unreadable-"));
+    assert!(has_backup, "expected quarantined peers.db backup");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sync_delivered_and_empty_router_never_wipe_persisted_state_db() {
+    let dir = unique_temp_dir("non_destructive_sync");
+    let db_path = dir.join(lxmf_rust::state_store::DB_FILE);
+    let tid_a = vec![0x11u8; 32];
+    let tid_b = vec![0x22u8; 32];
+    {
+        let mut store = StateStore::open(db_path.clone()).unwrap();
+        assert!(store.mark_locally_delivered(&tid_a, 1700000001.0));
+        // Empty sync must NOT wipe existing persisted rows
+        store.sync_delivered_transient_ids(&HashMap::new()).unwrap();
+        // Partial sync with only tid_b must preserve tid_a
+        let mut partial = HashMap::new();
+        partial.insert(tid_b.clone(), 1700000002.0);
+        store.sync_delivered_transient_ids(&partial).unwrap();
+        store.close_clean();
+    }
+    let store = StateStore::open(db_path).unwrap();
+    let loaded = store.load_delivered_transient_ids();
+    assert_eq!(loaded.get(&tid_a), Some(&1700000001.0));
+    assert_eq!(loaded.get(&tid_b), Some(&1700000002.0));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unpeer_removes_peer_from_peers_db_preventing_zombie_resurrection() {
+    use lxmf_rust::lxm_router::LXMRouter;
+    use reticulum_rust::identity::Identity;
+
+    let dir = unique_temp_dir("unpeer_no_zombie");
+    let peer_hash = vec![0x77u8; 16];
+    let id = Identity::new(true);
+
+    let router = LXMRouter::new(
+        Some(id.clone()),
+        dir.to_string_lossy().into_owned(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        false,
+        Vec::new(),
+        None,
+        false,
+        0,
+        0.0,
+        0.0,
+        0.0,
+        26.0,
+        None,
+    )
+    .expect("router");
+
+    {
+        let mut r = router.lock().unwrap();
+        r.enable_propagation().expect("enable_propagation");
+        r.peer(peer_hash.clone(), 1700000000.0, 256.0, Some(1024.0), 16.0, 3.0, 18.0, Vec::new());
+        assert!(r.peers.contains_key(&peer_hash));
+        r.save_peers();
+
+        let peer_db = PathBuf::from(&r.storagepath).join(lxmf_rust::peer_store::DB_FILE);
+        // Confirm persisted to peers.db
+        let ps = PeerStore::open(peer_db.clone()).unwrap();
+        assert!(
+            ps.load_all().iter().any(|p| p.destination_hash == peer_hash),
+            "peer must be persisted before unpeer"
+        );
+        drop(ps);
+
+        // Now unpeer at a newer timebase and verify peers.db deletes it immediately
+        r.unpeer(peer_hash.clone(), Some(1700000010.0));
+        assert!(!r.peers.contains_key(&peer_hash));
+    }
+
+    let peer_db = dir.join("lxmf").join(lxmf_rust::peer_store::DB_FILE);
+    let ps = PeerStore::open(peer_db).unwrap();
+    assert!(
+        !ps.load_all().iter().any(|p| p.destination_hash == peer_hash),
+        "unpeered peer must be removed from peers.db so it cannot resurrect on restart"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn state_db_ios_pragmas_match_jrl290_standard() {
+    let dir = unique_temp_dir("ios_pragmas");
+    let db_path = dir.join(lxmf_rust::state_store::DB_FILE);
+    let store = StateStore::open(db_path.clone()).unwrap();
+    store.close_clean();
+    drop(store);
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+    let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
+    let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(journal_mode.to_lowercase(), "wal");
+    assert_eq!(auto_vacuum, 2, "expected INCREMENTAL auto_vacuum (2)");
+    assert_eq!(user_version, 1);
+    let _ = fs::remove_dir_all(&dir);
 }

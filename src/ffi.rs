@@ -405,6 +405,10 @@ pub fn router_destroy(router_handle: u64) -> Result<(), String> {
 
             // As LXMRouter.exit_handler persists its state on the way out.
             r.save_locally_delivered_transient_ids();
+            if r.propagation_node {
+                r.save_peers();
+            }
+            r.close_stores();
         }
     }
     if destroy_handle(router_handle) {

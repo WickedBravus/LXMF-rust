@@ -31,12 +31,22 @@ use reticulum_rust::transport::Transport;
 use rmpv::Value;
 
 fn python_bin() -> String {
-    let venv_py = "/tmp/work-162/venv/bin/python";
-    if std::path::Path::new(venv_py).exists() {
-        venv_py.to_string()
-    } else {
-        "python3".to_string()
+    if let Ok(p) = std::env::var("LXMF_PYTHON") {
+        if !p.is_empty() {
+            return p;
+        }
     }
+    "python3".to_string()
+}
+
+fn has_python_lxmf_132() -> bool {
+    Command::new(python_bin())
+        .args(["-c", "import RNS, LXMF"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 fn run_python_json(script: &str, input_json: &str) -> serde_json::Value {
@@ -163,6 +173,10 @@ fn constants_and_fields_match_lxmf_132() {
 
 #[test]
 fn python_oracle_stamps_and_legacy_fallback() {
+    if !has_python_lxmf_132() {
+        eprintln!("skipping python_oracle_stamps_and_legacy_fallback: Python RNS/LXMF not installed (set LXMF_PYTHON)");
+        return;
+    }
     // 1. Rust generates 1.3.2 universal non-expanded stamps (delivery, PN, peering)
     let msg_id = reticulum_rust::identity::full_hash(b"lxmf-132-delivery-test-id");
     let (rust_deliv_stamp, rust_deliv_val) =
@@ -288,6 +302,10 @@ print(json.dumps({
 
 #[test]
 fn python_oracle_announces_and_message_wire_format() {
+    if !has_python_lxmf_132() {
+        eprintln!("skipping python_oracle_announces_and_message_wire_format: Python RNS/LXMF not installed (set LXMF_PYTHON)");
+        return;
+    }
     let tmp = TempDirGuard::new("lxmf-132-oracle");
     let router_arc = LXMRouter::new(
         Some(Identity::new(true)),
@@ -665,6 +683,10 @@ fn router_security_and_state_parity_132() {
 
 #[test]
 fn live_wire_interop_rust_lxmf_and_python_lxmf_132() {
+    if !has_python_lxmf_132() {
+        eprintln!("skipping live_wire_interop_rust_lxmf_and_python_lxmf_132: Python RNS/LXMF not installed (set LXMF_PYTHON)");
+        return;
+    }
     // End-to-end live TCP wire interop between stock Python RNS 1.6.2 + LXMF 1.3.2
     // and Rust Reticulum 1.6.2 + LXMF-rust 1.3.2:
     //   1. Bidirectional announce & path discovery (4-element delivery + 8-element PN)

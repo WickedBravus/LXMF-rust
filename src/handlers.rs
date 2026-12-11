@@ -186,6 +186,12 @@ pub fn propagation_announce_handler(router: Arc<Mutex<LXMRouter>>) -> AnnounceHa
 
 /// Create an announce handler that re-establishes an app-link for a specific
 /// destination aspect whenever an announce (or path-response) arrives.
+///
+/// The announce callback runs on Transport's inbound thread; acquiring the
+/// router mutex inline would risk lock-ordering inversions (router -> Transport
+/// vs Transport -> router) and stall inbound packet dispatch (and iOS UI
+/// callers awaiting the router lock). Check `AppLinks` lock-free first and
+/// hand off the reconnect work to a short-lived thread only when needed.
 pub fn app_link_reconnect_handler(
 	router: Arc<Mutex<LXMRouter>>,
 	aspect_filter: String,
@@ -199,6 +205,8 @@ pub fn app_link_reconnect_handler(
 		if !should_reconnect {
 			return;
 		}
+		// Spawn off Transport's announce callback thread to avoid blocking
+		// inbound packet processing or inverting lock order with the router.
 		let router_for_thread = router.clone();
 		let dest = destination_hash.to_vec();
 		std::thread::spawn(move || {

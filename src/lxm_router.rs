@@ -2596,6 +2596,11 @@ impl LXMRouter {
 			};
 			if should_remove {
 				self.peers.remove(&destination_hash);
+				if let Ok(mut guard) = self.peer_store.lock() {
+					if let Some(store) = guard.as_mut() {
+						store.remove_peer(&destination_hash);
+					}
+				}
 			}
 		}
 	}
@@ -2762,11 +2767,6 @@ impl LXMRouter {
 		}
 		for transient_id in removed {
 			self.locally_processed_transient_ids.remove(&transient_id);
-		if let Ok(guard) = self.state_store.lock() {
-			if let Some(store) = guard.as_ref() {
-				store.remove_locally_processed(&transient_id);
-			}
-		}
 			log(
 				format!("Cleaned {} from locally processed cache", prettyhexrep(&transient_id)),
 				LOG_DEBUG,
@@ -2951,18 +2951,42 @@ impl LXMRouter {
 	/// mid-write leaves the last copy, never a torn one, which
 	/// `load_cached_state` would replace with an empty cache.
 	pub(crate) fn save_locally_delivered_transient_ids(&self) {
+		if self.locally_delivered_transient_ids.is_empty() {
+			return;
+		}
 		if let Ok(mut guard) = self.state_store.lock() {
 			if let Some(store) = guard.as_mut() {
-				let _ = store.sync_delivered_transient_ids(&self.locally_delivered_transient_ids);
+				if let Err(e) = store.sync_delivered_transient_ids(&self.locally_delivered_transient_ids) {
+					log(format!("Failed to sync delivered transient IDs: {e}"), LOG_ERROR, false, false);
+				}
 			}
 		}
 	}
 
 	#[allow(dead_code)]
 	fn save_locally_processed_transient_ids(&self) {
+		if self.locally_processed_transient_ids.is_empty() {
+			return;
+		}
 		if let Ok(mut guard) = self.state_store.lock() {
 			if let Some(store) = guard.as_mut() {
-				let _ = store.sync_processed_transient_ids(&self.locally_processed_transient_ids);
+				if let Err(e) = store.sync_processed_transient_ids(&self.locally_processed_transient_ids) {
+					log(format!("Failed to sync processed transient IDs: {e}"), LOG_ERROR, false, false);
+				}
+			}
+		}
+	}
+
+	/// Checkpoint WAL frames and release SQLite handles cleanly on shutdown.
+	pub(crate) fn close_stores(&self) {
+		if let Ok(mut guard) = self.state_store.lock() {
+			if let Some(store) = guard.take() {
+				store.close_clean();
+			}
+		}
+		if let Ok(mut guard) = self.peer_store.lock() {
+			if let Some(store) = guard.take() {
+				store.close_clean();
 			}
 		}
 	}
@@ -3187,6 +3211,11 @@ impl LXMRouter {
 
 		for peer_id in culled {
 			self.peers.remove(&peer_id);
+			if let Ok(mut guard) = self.peer_store.lock() {
+				if let Some(store) = guard.as_mut() {
+					store.remove_peer(&peer_id);
+				}
+			}
 			log(
 				format!("Removing peer {} due to excessive unreachability", prettyhexrep(&peer_id)),
 				LOG_WARNING,

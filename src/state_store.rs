@@ -1,11 +1,17 @@
 //! Mainstream LXMF 1.3.2 SQLite router state store (`<storagepath>/state.db`),
 //! bit-for-bit schema-compatible with upstream `markqvist/LXMF` v1.3.2
 //! (`LXMF/Storage.py::LXMFStore`) and `ratspeak/rsLXMF`.
+//!
+//! Connection pragmas, corrupt-file quarantine, and clean-close semantics
+//! follow the same iOS-safe SQLite discipline as `name_ledger` and
+//! `Reticulum-rust`'s `known_destinations` store.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use reticulum_rust::{log, LOG_ERROR};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::lxm_router::{AvailableTickets, TicketEntry};
@@ -14,6 +20,15 @@ pub const DB_FILE: &str = "state.db";
 const CURRENT_VERSION: i64 = 1;
 const CULL_CHUNK: usize = 4096;
 const VACUUM_PAGES: usize = 64;
+const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+
+enum OpenError {
+    /// Database schema version is newer than this binary understands.
+    /// Never quarantine or wipe — refuse cleanly so a downgrade never destroys data.
+    UnsupportedVersion(String),
+    /// Database could not be opened, configured, or probed (corrupt/truncated file).
+    Unreadable(String),
+}
 
 pub struct StateStore {
     db_path: PathBuf,
@@ -25,36 +40,72 @@ impl StateStore {
         if let Some(parent) = db_path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create lxmf storage dir: {e}"))?;
         }
-        let conn = Connection::open(&db_path).map_err(|e| format!("open state.db: {e}"))?;
-        configure_connection(&conn)?;
-        ensure_schema(&conn)?;
-        Ok(Self { db_path, conn })
+        match open_and_verify(&db_path) {
+            Ok(conn) => Ok(Self { db_path, conn }),
+            Err(OpenError::UnsupportedVersion(msg)) => Err(msg),
+            Err(OpenError::Unreadable(first_err)) => {
+                if !db_path.exists() {
+                    return Err(first_err);
+                }
+                set_aside_unreadable(&db_path, &first_err);
+                match open_and_verify(&db_path) {
+                    Ok(conn) => Ok(Self { db_path, conn }),
+                    Err(OpenError::UnsupportedVersion(msg)) | Err(OpenError::Unreadable(msg)) => {
+                        Err(msg)
+                    }
+                }
+            }
+        }
     }
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
     }
 
+    /// Best-effort clean shutdown checkpoint for iOS/embedded lifecycles so WAL
+    /// frames are flushed into the main database file and planner stats updated.
+    pub fn close_clean(&self) {
+        if let Err(e) = self.conn.execute_batch(
+            "PRAGMA optimize;
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        ) {
+            log(
+                format!("state.db clean close checkpoint failed: {e}"),
+                LOG_ERROR,
+                false,
+                false,
+            );
+        }
+    }
+
     pub fn update_stamp_cost(&self, destination_hash: &[u8], updated: f64, cost: Option<f64>) -> bool {
-        self.conn
-            .execute(
-                "INSERT INTO stamp_costs (destination_hash, updated, used, cost) \
-                 VALUES (?1, ?2, NULL, ?3) \
-                 ON CONFLICT(destination_hash) DO UPDATE SET \
-                   updated = excluded.updated, \
-                   cost = excluded.cost",
-                params![destination_hash, updated, cost],
-            )
-            .is_ok()
+        match self.conn.execute(
+            "INSERT INTO stamp_costs (destination_hash, updated, used, cost) \
+             VALUES (?1, ?2, NULL, ?3) \
+             ON CONFLICT(destination_hash) DO UPDATE SET \
+               updated = excluded.updated, \
+               cost = excluded.cost",
+            params![destination_hash, updated, cost],
+        ) {
+            Ok(_) => true,
+            Err(e) => {
+                log(format!("state.db update_stamp_cost failed: {e}"), LOG_ERROR, false, false);
+                false
+            }
+        }
     }
 
     pub fn remove_stamp_cost(&self, destination_hash: &[u8]) -> bool {
-        self.conn
-            .execute(
-                "DELETE FROM stamp_costs WHERE destination_hash = ?1",
-                params![destination_hash],
-            )
-            .is_ok()
+        match self.conn.execute(
+            "DELETE FROM stamp_costs WHERE destination_hash = ?1",
+            params![destination_hash],
+        ) {
+            Ok(_) => true,
+            Err(e) => {
+                log(format!("state.db remove_stamp_cost failed: {e}"), LOG_ERROR, false, false);
+                false
+            }
+        }
     }
 
     pub fn get_outbound_stamp_cost(&self, destination_hash: &[u8]) -> Option<f64> {
@@ -93,19 +144,27 @@ impl StateStore {
         out
     }
 
+    /// Non-destructive upsert of in-memory stamp costs.
+    /// Never issues a wholesale `DELETE FROM`, so an empty or partially-loaded
+    /// router cannot wipe previously persisted rows.
     pub fn sync_stamp_costs(&mut self, map: &HashMap<Vec<u8>, (f64, f64)>) -> Result<(), String> {
+        if map.is_empty() {
+            return Ok(());
+        }
         let tx = self.conn.transaction().map_err(|e| format!("begin stamp_costs tx: {e}"))?;
-        tx.execute("DELETE FROM stamp_costs", []).map_err(|e| format!("clear stamp_costs: {e}"))?;
         {
             let mut stmt = tx
                 .prepare_cached(
                     "INSERT INTO stamp_costs (destination_hash, updated, used, cost) \
-                     VALUES (?1, ?2, NULL, ?3)",
+                     VALUES (?1, ?2, NULL, ?3) \
+                     ON CONFLICT(destination_hash) DO UPDATE SET \
+                       updated = excluded.updated, \
+                       cost = excluded.cost",
                 )
                 .map_err(|e| format!("prepare stamp_costs: {e}"))?;
             for (dest, &(updated, cost)) in map {
                 stmt.execute(params![dest.as_slice(), updated, cost])
-                    .map_err(|e| format!("insert stamp_cost: {e}"))?;
+                    .map_err(|e| format!("upsert stamp_cost: {e}"))?;
             }
         }
         tx.commit().map_err(|e| format!("commit stamp_costs: {e}"))
@@ -124,12 +183,21 @@ impl StateStore {
     }
 
     pub fn remove_locally_processed(&self, transient_id: &[u8]) -> bool {
-        self.conn
-            .execute(
-                "DELETE FROM processed_transient_ids WHERE transient_id = ?1",
-                params![transient_id],
-            )
-            .is_ok()
+        match self.conn.execute(
+            "DELETE FROM processed_transient_ids WHERE transient_id = ?1",
+            params![transient_id],
+        ) {
+            Ok(_) => true,
+            Err(e) => {
+                log(
+                    format!("state.db remove_locally_processed failed: {e}"),
+                    LOG_ERROR,
+                    false,
+                    false,
+                );
+                false
+            }
+        }
     }
 
     pub fn load_delivered_transient_ids(&self) -> HashMap<Vec<u8>, f64> {
@@ -157,41 +225,68 @@ impl StateStore {
     }
 
     pub fn remember_outbound_ticket(&self, destination_hash: &[u8], expires: f64, ticket: &[u8]) -> bool {
-        self.conn
-            .execute(
-                "INSERT INTO tickets_outbound (destination_hash, expires, ticket) \
-                 VALUES (?1, ?2, ?3) \
-                 ON CONFLICT(destination_hash) DO UPDATE SET \
-                   expires = excluded.expires, \
-                   ticket = excluded.ticket",
-                params![destination_hash, expires, ticket],
-            )
-            .is_ok()
+        match self.conn.execute(
+            "INSERT INTO tickets_outbound (destination_hash, expires, ticket) \
+             VALUES (?1, ?2, ?3) \
+             ON CONFLICT(destination_hash) DO UPDATE SET \
+               expires = excluded.expires, \
+               ticket = excluded.ticket",
+            params![destination_hash, expires, ticket],
+        ) {
+            Ok(_) => true,
+            Err(e) => {
+                log(
+                    format!("state.db remember_outbound_ticket failed: {e}"),
+                    LOG_ERROR,
+                    false,
+                    false,
+                );
+                false
+            }
+        }
     }
 
     pub fn store_inbound_ticket(&self, destination_hash: &[u8], ticket: &[u8], expires: f64) -> bool {
-        self.conn
-            .execute(
-                "INSERT INTO tickets_inbound (ticket, destination_hash, expires) \
-                 VALUES (?1, ?2, ?3) \
-                 ON CONFLICT(ticket) DO UPDATE SET \
-                   destination_hash = excluded.destination_hash, \
-                   expires = excluded.expires",
-                params![ticket, destination_hash, expires],
-            )
-            .is_ok()
+        match self.conn.execute(
+            "INSERT INTO tickets_inbound (ticket, destination_hash, expires) \
+             VALUES (?1, ?2, ?3) \
+             ON CONFLICT(ticket) DO UPDATE SET \
+               destination_hash = excluded.destination_hash, \
+               expires = excluded.expires",
+            params![ticket, destination_hash, expires],
+        ) {
+            Ok(_) => true,
+            Err(e) => {
+                log(
+                    format!("state.db store_inbound_ticket failed: {e}"),
+                    LOG_ERROR,
+                    false,
+                    false,
+                );
+                false
+            }
+        }
     }
 
     pub fn mark_last_ticket_delivery(&self, destination_hash: &[u8], timestamp: f64) -> bool {
-        self.conn
-            .execute(
-                "INSERT INTO ticket_deliveries (destination_hash, timestamp) \
-                 VALUES (?1, ?2) \
-                 ON CONFLICT(destination_hash) DO UPDATE SET \
-                   timestamp = excluded.timestamp",
-                params![destination_hash, timestamp],
-            )
-            .is_ok()
+        match self.conn.execute(
+            "INSERT INTO ticket_deliveries (destination_hash, timestamp) \
+             VALUES (?1, ?2) \
+             ON CONFLICT(destination_hash) DO UPDATE SET \
+               timestamp = excluded.timestamp",
+            params![destination_hash, timestamp],
+        ) {
+            Ok(_) => true,
+            Err(e) => {
+                log(
+                    format!("state.db mark_last_ticket_delivery failed: {e}"),
+                    LOG_ERROR,
+                    false,
+                    false,
+                );
+                false
+            }
+        }
     }
 
     pub fn load_available_tickets(&self) -> AvailableTickets {
@@ -238,40 +333,61 @@ impl StateStore {
         tickets
     }
 
+    /// Non-destructive upsert of in-memory available tickets.
+    /// Expired tickets are removed via `cull_tickets_outbound` / `cull_tickets_inbound`.
     pub fn sync_available_tickets(&mut self, tickets: &AvailableTickets) -> Result<(), String> {
+        if tickets.outbound.is_empty()
+            && tickets.inbound.is_empty()
+            && tickets.last_deliveries.is_empty()
+        {
+            return Ok(());
+        }
         let tx = self.conn.transaction().map_err(|e| format!("begin tickets tx: {e}"))?;
-        tx.execute_batch(
-            "DELETE FROM tickets_outbound;
-             DELETE FROM tickets_inbound;
-             DELETE FROM ticket_deliveries;",
-        )
-        .map_err(|e| format!("clear tickets: {e}"))?;
         {
             let mut out_stmt = tx
-                .prepare_cached("INSERT INTO tickets_outbound (destination_hash, expires, ticket) VALUES (?1, ?2, ?3)")
+                .prepare_cached(
+                    "INSERT INTO tickets_outbound (destination_hash, expires, ticket) \
+                     VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(destination_hash) DO UPDATE SET \
+                       expires = excluded.expires, \
+                       ticket = excluded.ticket",
+                )
                 .map_err(|e| format!("prepare tickets_outbound: {e}"))?;
             for (dest, entry) in &tickets.outbound {
                 out_stmt
                     .execute(params![dest.as_slice(), entry.expires, entry.ticket.as_slice()])
-                    .map_err(|e| format!("insert outbound ticket: {e}"))?;
+                    .map_err(|e| format!("upsert outbound ticket: {e}"))?;
             }
+
             let mut in_stmt = tx
-                .prepare_cached("INSERT INTO tickets_inbound (ticket, destination_hash, expires) VALUES (?1, ?2, ?3)")
+                .prepare_cached(
+                    "INSERT INTO tickets_inbound (ticket, destination_hash, expires) \
+                     VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(ticket) DO UPDATE SET \
+                       destination_hash = excluded.destination_hash, \
+                       expires = excluded.expires",
+                )
                 .map_err(|e| format!("prepare tickets_inbound: {e}"))?;
             for (dest, map) in &tickets.inbound {
                 for (ticket_key, entry) in map {
                     in_stmt
                         .execute(params![ticket_key.as_slice(), dest.as_slice(), entry.expires])
-                        .map_err(|e| format!("insert inbound ticket: {e}"))?;
+                        .map_err(|e| format!("upsert inbound ticket: {e}"))?;
                 }
             }
+
             let mut del_stmt = tx
-                .prepare_cached("INSERT INTO ticket_deliveries (destination_hash, timestamp) VALUES (?1, ?2)")
+                .prepare_cached(
+                    "INSERT INTO ticket_deliveries (destination_hash, timestamp) \
+                     VALUES (?1, ?2) \
+                     ON CONFLICT(destination_hash) DO UPDATE SET \
+                       timestamp = excluded.timestamp",
+                )
                 .map_err(|e| format!("prepare ticket_deliveries: {e}"))?;
             for (dest, &ts) in &tickets.last_deliveries {
                 del_stmt
                     .execute(params![dest.as_slice(), ts])
-                    .map_err(|e| format!("insert ticket delivery: {e}"))?;
+                    .map_err(|e| format!("upsert ticket delivery: {e}"))?;
             }
         }
         tx.commit().map_err(|e| format!("commit tickets: {e}"))
@@ -286,9 +402,12 @@ impl StateStore {
     }
 
     pub fn incremental_vacuum(&self) {
-        let _ = self
+        if let Err(e) = self
             .conn
-            .execute_batch(&format!("PRAGMA incremental_vacuum({VACUUM_PAGES});"));
+            .execute_batch(&format!("PRAGMA incremental_vacuum({VACUUM_PAGES});"))
+        {
+            log(format!("state.db incremental_vacuum failed: {e}"), LOG_ERROR, false, false);
+        }
     }
 
     pub fn import_legacy_files(&mut self, storage_dir: &Path) -> usize {
@@ -350,7 +469,13 @@ impl StateStore {
             "INSERT INTO {table} ({key_col}, {ts_col}) VALUES (?1, ?2) \
              ON CONFLICT({key_col}) DO UPDATE SET {ts_col} = excluded.{ts_col}"
         );
-        self.conn.execute(&sql, params![key, ts]).is_ok()
+        match self.conn.execute(&sql, params![key, ts]) {
+            Ok(_) => true,
+            Err(e) => {
+                log(format!("state.db upsert into {table} failed: {e}"), LOG_ERROR, false, false);
+                false
+            }
+        }
     }
 
     fn load_transient_table(&self, table: &str) -> HashMap<Vec<u8>, f64> {
@@ -366,14 +491,21 @@ impl StateStore {
         out
     }
 
+    /// Non-destructive upsert of transient IDs. Expired rows are reclaimed by
+    /// `cull_delivered` / `cull_processed`, never via a table-wiping `DELETE FROM`.
     fn sync_transient_table(&mut self, table: &str, map: &HashMap<Vec<u8>, f64>) -> Result<(), String> {
+        if map.is_empty() {
+            return Ok(());
+        }
         let tx = self.conn.transaction().map_err(|e| format!("begin {table} tx: {e}"))?;
-        tx.execute(&format!("DELETE FROM {table}"), []).map_err(|e| format!("clear {table}: {e}"))?;
         {
-            let sql = format!("INSERT INTO {table} (transient_id, received) VALUES (?1, ?2)");
+            let sql = format!(
+                "INSERT INTO {table} (transient_id, received) VALUES (?1, ?2) \
+                 ON CONFLICT(transient_id) DO UPDATE SET received = excluded.received"
+            );
             let mut stmt = tx.prepare_cached(&sql).map_err(|e| format!("prepare {table}: {e}"))?;
             for (id, &ts) in map {
-                stmt.execute(params![id.as_slice(), ts]).map_err(|e| format!("insert {table}: {e}"))?;
+                stmt.execute(params![id.as_slice(), ts]).map_err(|e| format!("upsert {table}: {e}"))?;
             }
         }
         tx.commit().map_err(|e| format!("commit {table}: {e}"))
@@ -449,30 +581,50 @@ impl StateStore {
             "DELETE FROM {table} WHERE rowid IN \
              (SELECT rowid FROM {table} WHERE {ts_col} < ?1 LIMIT {limit})"
         );
-        self.conn.execute(&sql, params![cutoff]).unwrap_or(0)
+        match self.conn.execute(&sql, params![cutoff]) {
+            Ok(n) => n,
+            Err(e) => {
+                log(format!("state.db cull {table} failed: {e}"), LOG_ERROR, false, false);
+                0
+            }
+        }
     }
 }
 
+fn open_and_verify(db_path: &Path) -> Result<Connection, OpenError> {
+    let conn = Connection::open(db_path)
+        .map_err(|e| OpenError::Unreadable(format!("open state.db: {e}")))?;
+    configure_connection(&conn).map_err(OpenError::Unreadable)?;
+    ensure_schema(&conn)?;
+    probe_tables(&conn).map_err(OpenError::Unreadable)?;
+    Ok(conn)
+}
+
 fn configure_connection(conn: &Connection) -> Result<(), String> {
+    conn.busy_timeout(BUSY_TIMEOUT)
+        .map_err(|e| format!("set state.db busy_timeout: {e}"))?;
+    // Auto-vacuum must be configured before creating tables on a fresh database.
+    conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
+        .map_err(|e| format!("set state.db auto_vacuum: {e}"))?;
+    conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
+        .map_err(|e| format!("set state.db journal_mode=WAL: {e}"))?;
     conn.execute_batch(
-        "PRAGMA auto_vacuum = INCREMENTAL;
-         PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA journal_size_limit = 8388608;
+        "PRAGMA synchronous = NORMAL;
          PRAGMA cache_size = -1024;
-         PRAGMA busy_timeout = 5000;",
+         PRAGMA wal_autocheckpoint = 256;
+         PRAGMA journal_size_limit = 8388608;",
     )
     .map_err(|e| format!("configure state.db pragmas: {e}"))
 }
 
-fn ensure_schema(conn: &Connection) -> Result<(), String> {
+fn ensure_schema(conn: &Connection) -> Result<(), OpenError> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(|e| format!("read state.db user_version: {e}"))?;
+        .map_err(|e| OpenError::Unreadable(format!("read state.db user_version: {e}")))?;
     if version > CURRENT_VERSION {
-        return Err(format!(
+        return Err(OpenError::UnsupportedVersion(format!(
             "state.db user_version {version} is newer than supported {CURRENT_VERSION}"
-        ));
+        )));
     }
     conn.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS stamp_costs (
@@ -509,7 +661,55 @@ fn ensure_schema(conn: &Connection) -> Result<(), String> {
          CREATE INDEX IF NOT EXISTS idx_tickets_in_dest ON tickets_inbound (destination_hash);
          PRAGMA user_version = {CURRENT_VERSION};"
     ))
-    .map_err(|e| format!("init state.db schema: {e}"))
+    .map_err(|e| OpenError::Unreadable(format!("init state.db schema: {e}")))
+}
+
+/// Probe every table at open time so a corrupt database fails loudly during
+/// `open()` (and is quarantined), rather than silently failing on first query.
+fn probe_tables(conn: &Connection) -> Result<(), String> {
+    for table in [
+        "stamp_costs",
+        "delivered_transient_ids",
+        "processed_transient_ids",
+        "tickets_outbound",
+        "tickets_inbound",
+        "ticket_deliveries",
+    ] {
+        let sql = format!("SELECT count(*) FROM {table}");
+        conn.query_row(&sql, [], |_| Ok(()))
+            .map_err(|e| format!("probe state.db table {table}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Quarantine an unreadable database and its WAL/SHM sidecars beside the
+/// original path (`*.unreadable-<unix_secs>`) so a fresh DB can be created
+/// without losing forensic evidence.
+pub(crate) fn set_aside_unreadable(db_path: &Path, reason: &str) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let suffix = format!(".unreadable-{ts}");
+    for ext in ["", "-wal", "-shm"] {
+        let mut src = db_path.as_os_str().to_os_string();
+        src.push(ext);
+        let src_path = PathBuf::from(&src);
+        if src_path.exists() {
+            let mut dst = src;
+            dst.push(&suffix);
+            let _ = fs::rename(&src_path, PathBuf::from(dst));
+        }
+    }
+    log(
+        format!(
+            "Quarantined unreadable database {} (*{suffix}) and recreating cleanly: {reason}",
+            db_path.display()
+        ),
+        LOG_ERROR,
+        false,
+        false,
+    );
 }
 
 fn mark_imported(path: &Path) {
